@@ -3,30 +3,28 @@ package de.tailremote.app
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
-import android.content.Intent
+import android.content.Context
 import android.graphics.Color
-import android.net.Uri
-import android.net.http.SslError
 import android.os.Bundle
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
-import android.webkit.PermissionRequest
-import android.webkit.SslErrorHandler
+import android.view.inputmethod.InputMethodManager
 import android.webkit.WebChromeClient
-import android.webkit.WebResourceError
-import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
 import android.webkit.WebView
-import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import org.webrtc.SurfaceViewRenderer
 
 class MainActivity : Activity() {
 
@@ -36,56 +34,47 @@ class MainActivity : Activity() {
         const val KEY_URL = "url"
     }
 
+    private lateinit var renderer: SurfaceViewRenderer
     private lateinit var webView: WebView
+    private lateinit var root: FrameLayout
     private lateinit var overlay: LinearLayout
     private lateinit var statusText: TextView
     private lateinit var errorText: TextView
     private lateinit var spinner: ProgressBar
-    private lateinit var btnRetry: Button
-    private lateinit var btnTailscale: Button
-    private lateinit var btnUrl: Button
+    private lateinit var imeEdit: EditText
+    private lateinit var modButtons: Map<Int, Button>
+
+    private var client: WebRtcClient? = null
+    private lateinit var touch: TouchController
+    private var nativeRunning = false
 
     @Volatile private var connecting = false
-    @Volatile private var loaded = false
 
     private val targetUrl: String
         get() = getSharedPreferences(PREFS, MODE_PRIVATE)
             .getString(KEY_URL, DEFAULT_URL) ?: DEFAULT_URL
 
-    private fun hostPort(url: String): Pair<String, Int> = try {
-        val u = Uri.parse(url)
-        Pair(u.host ?: "", if (u.port > 0) u.port else 443)
-    } catch (_: Exception) {
-        Pair("", 443)
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         buildUi()
-        val root = FrameLayout(this)
-        root.addView(
-            webView,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        )
-        root.addView(overlay)
         setContentView(root)
         immersive()
     }
 
     override fun onResume() {
         super.onResume()
-        webView.onResume()
-        // Nach Rueckkehr aus der Tailscale-App (z. B. VPN-Ersteinrichtung) erneut versuchen.
-        if (!loaded && !connecting) startConnect()
+        if (!nativeRunning && !connecting) startSession()
     }
 
     override fun onPause() {
-        webView.onPause()
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        client?.close()
+        client = null
+        super.onDestroy()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -100,38 +89,74 @@ class MainActivity : Activity() {
         }
     }
 
+    // ------------------------------------------------------------------
+    // UI
+    // ------------------------------------------------------------------
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun buildUi() {
-        webView = WebView(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
+        root = FrameLayout(this)
+
+        renderer = SurfaceViewRenderer(this)
+        touch = TouchController(renderer) { bytes, unreliable -> client?.send(bytes, unreliable) }
+        root.addView(
+            renderer,
+            FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
-            setBackgroundColor(Color.parseColor("#000000"))
+        )
+
+        // Unsichtbares Eingabefeld als IME-Anker für die Bildschirmtastatur
+        imeEdit = EditText(this).apply {
+            alpha = 0f
+            setTextIsSelectable(false)
+            isSingleLine = true
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: Editable) {
+                    if (s.isNotEmpty()) {
+                        client?.send(InputProtocol.text(s.toString()) ?: return, false)
+                        s.clear()
+                    }
+                }
+            })
+        }
+        root.addView(imeEdit, FrameLayout.LayoutParams(1, 1))
+
+        buildWebView()
+        buildOverlay()
+        buildControlBar()
+    }
+
+    private fun buildWebView() {
+        webView = WebView(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(Color.BLACK)
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
-                databaseEnabled = true
-                cacheMode = WebSettings.LOAD_DEFAULT
                 mediaPlaybackRequiresUserGesture = false
-                javaScriptCanOpenWindowsAutomatically = true
-                setSupportMultipleWindows(true)
-                loadWithOverviewMode = true
-                useWideViewPort = true
-                setSupportZoom(false)
             }
-            setNetworkAvailable(true)
-            webViewClient = TailWebViewClient()
             webChromeClient = object : WebChromeClient() {
-                override fun onPermissionRequest(request: PermissionRequest) {
-                    // WebRTC (Mikrofon/Kamera) fuer TailRemote erlauben
+                override fun onPermissionRequest(request: android.webkit.PermissionRequest) {
                     runOnUiThread { request.grant(request.resources) }
                 }
             }
         }
+        root.addView(
+            webView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+    }
 
+    private fun buildOverlay() {
         statusText = TextView(this).apply {
-            textSize = 17f
+            textSize = 16f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
         }
@@ -148,14 +173,11 @@ class MainActivity : Activity() {
             transformationMethod = null
             setOnClickListener { onClick() }
         }
-        btnRetry = btn("Erneut versuchen") { startConnect() }
-        btnTailscale = btn("Tailscale öffnen") { TailnetGate.openApp(this) }
-        btnUrl = btn("URL ändern") { askUrl() }
 
         overlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#E60B0F14"))
+            setBackgroundColor(Color.parseColor("#F20B0F14"))
             setPadding(48, 48, 48, 48)
             addView(TextView(this@MainActivity).apply {
                 text = "TailRemote"
@@ -164,42 +186,100 @@ class MainActivity : Activity() {
                 gravity = Gravity.CENTER
             })
             addView(TextView(this@MainActivity).apply {
-                text = hostPort(targetUrl).first
-                textSize = 13f
+                text = targetUrl
+                textSize = 12f
                 setTextColor(Color.parseColor("#9AA7B4"))
                 gravity = Gravity.CENTER
-                setPadding(0, 6, 0, 28)
+                setPadding(0, 6, 0, 24)
             })
-            addView(spinner, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { gravity = Gravity.CENTER })
-            addView(statusText, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { setMargins(0, 20, 0, 0) })
+            addView(spinner, centerParams())
+            addView(statusText, matchParams().apply { setMargins(0, 20, 0, 0) })
             addView(errorText)
-            addView(btnRetry, rowParams().apply { topMargin = 36 })
-            addView(btnTailscale, rowParams().apply { topMargin = 12 })
-            addView(btnUrl, rowParams().apply { topMargin = 12 })
+            addView(btn("Erneut versuchen") { startSession() }, matchParams().apply { topMargin = 32 })
+            addView(btn("Tailscale öffnen") { TailnetGate.openApp(this@MainActivity) }, matchParams().apply { topMargin = 12 })
+            addView(btn("Browser-Fallback") { showWebViewFallback() }, matchParams().apply { topMargin = 12 })
+            addView(btn("URL ändern") { askUrl() }, matchParams().apply { topMargin = 12 })
         }
+        root.addView(overlay)
     }
 
-    private fun rowParams() = LinearLayout.LayoutParams(
+    private fun buildControlBar() {
+        val defs = linkedMapOf(
+            InputProtocol.MOD_META to "⌘",
+            InputProtocol.MOD_CTRL to "⌃",
+            InputProtocol.MOD_ALT to "⌥",
+            InputProtocol.MOD_SHIFT to "⇧",
+        )
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.parseColor("#660B0F14"))
+            setPadding(8, 4, 8, 4)
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val modMap = mutableMapOf<Int, Button>()
+        for ((bit, label) in defs) {
+            val b = Button(this).apply {
+                text = label
+                transformationMethod = null
+                textSize = 15f
+                setOnClickListener { toggleModifier(bit, this) }
+            }
+            modMap[bit] = b
+            row.addView(b, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        val keyBtn = Button(this).apply {
+            text = "⌨"
+            transformationMethod = null
+            setOnClickListener { toggleIme() }
+        }
+        row.addView(keyBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        modButtons = modMap
+        root.addView(
+            row,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            )
+        )
+    }
+
+    private fun centerParams() = LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+    ).apply { gravity = Gravity.CENTER }
+
+    private fun matchParams() = LinearLayout.LayoutParams(
         LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
     )
 
-    private fun showOverlay(status: String, error: String? = null, showButtons: Boolean = false) {
-        runOnUiThread {
-            statusText.text = status
-            errorText.text = error ?: ""
-            errorText.visibility = if (error == null) View.GONE else View.VISIBLE
-            spinner.visibility = if (showButtons) View.GONE else View.VISIBLE
-            btnRetry.visibility = if (showButtons) View.VISIBLE else View.GONE
-            btnTailscale.visibility = if (showButtons) View.VISIBLE else View.GONE
-            btnUrl.visibility = if (showButtons) View.VISIBLE else View.GONE
-            overlay.visibility = View.VISIBLE
+    private fun toggleModifier(bit: Int, button: Button) {
+        val webCode = when (bit) {
+            InputProtocol.MOD_META -> "MetaLeft"
+            InputProtocol.MOD_CTRL -> "ControlLeft"
+            InputProtocol.MOD_ALT -> "AltLeft"
+            else -> "ShiftLeft"
+        }
+        val latched = (touch.modifiers and bit) != 0
+        if (latched) {
+            touch.modifiers = touch.modifiers and bit.inv()
+            client?.send(InputProtocol.key(false, webCode, 0, false) ?: return, false)
+            button.alpha = 0.55f
+        } else {
+            touch.modifiers = touch.modifiers or bit
+            client?.send(InputProtocol.key(true, webCode, 0, false) ?: return, false)
+            button.alpha = 1f
         }
     }
 
-    private fun hideOverlay() {
-        runOnUiThread {
-            loaded = true
-            overlay.visibility = View.GONE
+    private fun toggleIme() {
+        if (imeEdit.hasFocus()) {
+            imeEdit.clearFocus()
+            (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
+                .hideSoftInputFromWindow(imeEdit.windowToken, 0)
+        } else {
+            imeEdit.requestFocus()
+            (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
+                .showSoftInput(imeEdit, InputMethodManager.SHOW_IMPLICIT)
         }
     }
 
@@ -211,74 +291,145 @@ class MainActivity : Activity() {
             .setPositiveButton("Speichern") { _, _ ->
                 getSharedPreferences(PREFS, MODE_PRIVATE)
                     .edit().putString(KEY_URL, input.text.toString().trim()).apply()
-                loaded = false
-                startConnect()
+                startSession()
             }
             .setNegativeButton("Abbrechen", null)
             .show()
     }
 
-    // ---------------------------------------------------------------------
-    // Tailscale-Verbindungslogik
-    // ---------------------------------------------------------------------
+    private fun showWebViewFallback() {
+        overlay.visibility = View.GONE
+        renderer.visibility = View.GONE
+        webView.visibility = View.VISIBLE
+        webView.loadUrl(targetUrl)
+    }
 
-    private fun startConnect() {
+    // ------------------------------------------------------------------
+    // Session-Aufbau
+    // ------------------------------------------------------------------
+
+    private fun startSession() {
         if (connecting) return
         connecting = true
-        loaded = false
+        nativeRunning = false
+        runOnUiThread {
+            webView.visibility = View.GONE
+            renderer.visibility = View.VISIBLE
+            overlay.visibility = View.VISIBLE
+            spinner.visibility = View.VISIBLE
+            statusText.text = "Verbinde…"
+        }
+
         Thread {
             val (host, port) = hostPort(targetUrl)
             if (host.isBlank()) {
-                showOverlay("Keine gültige URL", "Bitte URL prüfen.", showButtons = true)
+                fail("Keine gültige URL", "Bitte URL prüfen.")
                 connecting = false
                 return@Thread
             }
 
-            showOverlay("Verbinde mit $host…")
-            if (TailnetGate.isHostReachable(host, port)) {
-                loadTarget()
+            status("Prüfe Tailnet…")
+            if (!TailnetGate.isHostReachable(host, port)) {
+                status("Tailscale ist aus – verbinde Tailnet…")
+                if (!TailnetGate.isInstalled(this)) {
+                    fail("Tailscale nicht gefunden", "Tailscale-App installieren und anmelden.")
+                    connecting = false
+                    return@Thread
+                }
+                TailnetGate.sendConnect(this)
+                if (!pollReachable(host, port, 15_000)) {
+                    status("Starte Tailscale…")
+                    TailnetGate.openApp(this)
+                    Thread.sleep(2500)
+                    TailnetGate.sendConnect(this)
+                    if (!pollReachable(host, port, 30_000)) {
+                        fail(
+                            "Verbindung nicht möglich",
+                            "Tailscale verbindet nicht. App öffnen, auf Verbinden tippen und zurückkehren."
+                        )
+                        connecting = false
+                        return@Thread
+                    }
+                }
+            }
+
+            // Native WebRTC-Session
+            val api = TailRemoteApi(targetUrl)
+            var display: TailRemoteApi.Display? = null
+            var lastError: Exception? = null
+            repeat(3) {
+                try {
+                    display = api.status().displays.firstOrNull { it.primary } ?: api.status().displays.first()
+                    return@repeat
+                } catch (e: Exception) {
+                    lastError = e
+                    Thread.sleep(1200)
+                }
+            }
+            val d = display
+            if (d == null) {
+                val e = lastError
+                if (e is TailRemoteApi.ApiException && e.status == 401) {
+                    askToken(api)
+                } else {
+                    fail("Host nicht erreichbar", e?.message ?: "unbekannt")
+                }
                 connecting = false
                 return@Thread
             }
 
-            // Host nicht erreichbar -> Tailscale ist vermutlich aus. Anmachen.
-            if (!TailnetGate.isInstalled(this)) {
-                showOverlay(
-                    "Tailscale nicht gefunden",
-                    "Installiere die Tailscale-App aus dem Play Store und melde dich an.",
-                    showButtons = true
-                )
-                connecting = false
-                return@Thread
+            runOnUiThread {
+                touch.videoAspect = if (d.height > 0) d.width.toFloat() / d.height else 16f / 9f
             }
-
-            showOverlay("Tailscale ist aus – verbinde Tailnet…")
-            TailnetGate.sendConnect(this)
-
-            // Phase 1: 15 s pollen (reicht meist, wenn Tailscale im Hintergrund lebt)
-            if (pollReachable(host, port, 15_000)) {
-                loadTarget()
-                connecting = false
-                return@Thread
-            }
-
-            // Phase 2: Tailscale-App wecken (bringt den Prozess zuverlaessig hoch,
-            // noetig auch beim VPN-Ersteinrichten), erneut Broadcast + 30 s pollen
-            showOverlay("Starte Tailscale…")
-            TailnetGate.openApp(this)
-            Thread.sleep(2500)
-            TailnetGate.sendConnect(this)
-            if (pollReachable(host, port, 30_000)) {
-                loadTarget()
-            } else {
-                showOverlay(
-                    "Verbindung nicht möglich",
-                    "Tailscale verbindet nicht.\nÖffne Tailscale, tippe auf Verbinden und kehre zurück – TailRemote versucht es dann automatisch.",
-                    showButtons = true
-                )
-            }
-            connecting = false
+            status("WebRTC-Verbindung…")
+            val c = WebRtcClient(this, api, renderer, object : WebRtcClient.Listener {
+                override fun onConnected() {}
+                override fun onFirstFrame() {
+                    nativeRunning = true
+                    connecting = false
+                    runOnUiThread { overlay.visibility = View.GONE }
+                }
+                override fun onClosed(reason: String) {
+                    client = null
+                    if (reason == "AUTH_REQUIRED") {
+                        askToken(api)
+                    } else {
+                        fail("Getrennt", reason)
+                    }
+                    connecting = false
+                }
+            })
+            client = c
+            c.connect(d.id)
         }.start()
+    }
+
+    private fun askToken(api: TailRemoteApi) {
+        runOnUiThread {
+            val input = EditText(this).apply { hint = "Zugangscode (6 Zeichen)" }
+            AlertDialog.Builder(this)
+                .setTitle("TailRemote-Auth")
+                .setView(input)
+                .setPositiveButton("Verbinden") { _, _ ->
+                    Thread {
+                        try {
+                            api.auth(input.text.toString().trim())
+                            startSession()
+                        } catch (e: Exception) {
+                            fail("Auth fehlgeschlagen", e.message ?: "")
+                        }
+                    }.start()
+                }
+                .setNegativeButton("Abbrechen", null)
+                .show()
+        }
+    }
+
+    private fun hostPort(url: String): Pair<String, Int> = try {
+        val u = android.net.Uri.parse(url)
+        Pair(u.host ?: "", if (u.port > 0) u.port else 443)
+    } catch (_: Exception) {
+        Pair("", 443)
     }
 
     private fun pollReachable(host: String, port: Int, durationMs: Long): Boolean {
@@ -290,58 +441,50 @@ class MainActivity : Activity() {
         return TailnetGate.isHostReachable(host, port)
     }
 
-    private fun loadTarget() {
-        showOverlay("Lade TailRemote…")
-        runOnUiThread { webView.loadUrl(targetUrl) }
+    private fun status(text: String) = runOnUiThread {
+        statusText.text = text
+        errorText.text = ""
+        spinner.visibility = View.VISIBLE
+        overlay.visibility = View.VISIBLE
     }
 
-    // ---------------------------------------------------------------------
-    // WebView
-    // ---------------------------------------------------------------------
+    private fun fail(title: String, detail: String) = runOnUiThread {
+        statusText.text = title
+        errorText.text = detail
+        spinner.visibility = View.GONE
+        overlay.visibility = View.VISIBLE
+    }
 
-    private inner class TailWebViewClient : WebViewClient() {
-        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-            val url = request.url.toString()
-            // Alles ausser dem TailRemote-Host extern oeffnen
-            val host = hostPort(targetUrl).first
-            return if (url.startsWith("http") && (Uri.parse(url).host == host)) {
-                false
-            } else {
-                runCatching { startActivity(Intent(Intent.ACTION_VIEW, request.url)) }
-                true
+    // ------------------------------------------------------------------
+    // Hardware-Tastatur
+    // ------------------------------------------------------------------
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (nativeRunning && webView.visibility != View.VISIBLE) {
+            val code = KeyCodes.webCode(event.keyCode)
+            if (code != null) {
+                when (event.action) {
+                    KeyEvent.ACTION_DOWN -> {
+                        if (event.repeatCount == 0) {
+                            client?.send(InputProtocol.key(true, code, KeyCodes.modifiers(event), false) ?: return false, false)
+                        } else {
+                            client?.send(InputProtocol.key(true, code, KeyCodes.modifiers(event), true) ?: return false, false)
+                        }
+                        return true
+                    }
+                    KeyEvent.ACTION_UP -> {
+                        client?.send(InputProtocol.key(false, code, KeyCodes.modifiers(event), false) ?: return false, false)
+                        return true
+                    }
+                }
+            }
+            // Unbekannte Tasten (Umlaute etc.) über TEXT-Kanal
+            val chars = event.unicodeChar
+            if (event.action == KeyEvent.ACTION_DOWN && chars > 0 && chars != '\n'.code) {
+                client?.send(InputProtocol.text(String(Character.toChars(chars))) ?: return false, false)
+                return true
             }
         }
-
-        override fun onPageFinished(view: WebView, url: String) {
-            if (url.startsWith("http")) hideOverlay()
-        }
-
-        override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-            if (request.isForMainFrame) {
-                loaded = false
-                showOverlay(
-                    "Verbindung verloren",
-                    "${error.description}\n\nTailRemote versucht es beim nächsten App-Start erneut.",
-                    showButtons = true
-                )
-            }
-        }
-
-        override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
-            // ts.net-Zertifikate sind gueltig; echte SSL-Fehler nicht schlucken
-            handler.cancel()
-            loaded = false
-            showOverlay("Zertifikatsfehler", error.toString(), showButtons = true)
-        }
-    }
-
-    @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
-        if (webView.canGoBack()) webView.goBack() else super.onBackPressed()
-    }
-
-    override fun onDestroy() {
-        webView.destroy()
-        super.onDestroy()
+        return super.dispatchKeyEvent(event)
     }
 }
