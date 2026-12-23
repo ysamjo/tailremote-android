@@ -64,7 +64,7 @@ object InputProtocol {
         b[0] = OP_WHEEL.toByte()
         b[1] = mods.toByte()
         b[2] = ((1 or (if (hasCoords) 2 else 0)).toByte())
-        putU16(b, 3, if (hasCoords) u16(x!!) else 0)
+        putU16(b, 3, if (hasCoords) u16(x) else 0)
         putU16(b, 5, if (hasCoords) u16(y) else 0)
         putF32(b, 7, dx)
         putF32(b, 11, dy)
@@ -102,7 +102,7 @@ object InputProtocol {
         b[1] = phase.toByte()
         b[2] = if (x != null) 1 else 0
         putU16(b, 3, if (x != null) u16(x) else 0)
-        putU16(b, 5, if (y != null) u16(y!!) else 0)
+        putU16(b, 5, if (y != null) u16(y) else 0)
         putF32(b, 7, amount)
         return b
     }

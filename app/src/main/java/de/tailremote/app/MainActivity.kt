@@ -64,7 +64,11 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (!nativeRunning && !connecting) startSession()
+        if (nativeRunning) {
+            client?.requestKeyframe()
+        } else if (!connecting && webView.visibility != View.VISIBLE) {
+            startSession()
+        }
     }
 
     override fun onPause() {
@@ -298,6 +302,11 @@ class MainActivity : Activity() {
     }
 
     private fun showWebViewFallback() {
+        val prev = client
+        client = null
+        nativeRunning = false
+        connecting = false
+        if (prev != null) Thread { prev.close() }.start()
         overlay.visibility = View.GONE
         renderer.visibility = View.GONE
         webView.visibility = View.VISIBLE
@@ -312,6 +321,8 @@ class MainActivity : Activity() {
         if (connecting) return
         connecting = true
         nativeRunning = false
+        val prev = client
+        client = null
         runOnUiThread {
             webView.visibility = View.GONE
             renderer.visibility = View.VISIBLE
@@ -321,6 +332,7 @@ class MainActivity : Activity() {
         }
 
         Thread {
+            prev?.close()
             val (host, port) = hostPort(targetUrl)
             if (host.isBlank()) {
                 fail("Keine gültige URL", "Bitte URL prüfen.")
@@ -357,13 +369,16 @@ class MainActivity : Activity() {
             val api = TailRemoteApi(targetUrl)
             var display: TailRemoteApi.Display? = null
             var lastError: Exception? = null
-            repeat(3) {
+            var attempt = 0
+            while (attempt < 3 && display == null) {
+                attempt++
                 try {
-                    display = api.status().displays.firstOrNull { it.primary } ?: api.status().displays.first()
-                    return@repeat
+                    val st = api.status()
+                    display = st.displays.firstOrNull { it.primary } ?: st.displays.first()
                 } catch (e: Exception) {
                     lastError = e
-                    Thread.sleep(1200)
+                    if (e is TailRemoteApi.ApiException && e.status == 401) break
+                    if (attempt < 3) Thread.sleep(1200)
                 }
             }
             val d = display
@@ -381,23 +396,34 @@ class MainActivity : Activity() {
             runOnUiThread {
                 touch.videoAspect = if (d.height > 0) d.width.toFloat() / d.height else 16f / 9f
                 status("WebRTC-Verbindung…")
+                var created: WebRtcClient? = null
                 val c = WebRtcClient(this, api, renderer, object : WebRtcClient.Listener {
                     override fun onConnected() {}
-                    override fun onFirstFrame() {
+                    override fun onFirstFrame(width: Int, height: Int) {
+                        if (client !== created) return
+                        if (height > 0) touch.videoAspect = width.toFloat() / height.toFloat()
                         nativeRunning = true
                         connecting = false
                         runOnUiThread { overlay.visibility = View.GONE }
                     }
+                    override fun onVideoSizeChanged(width: Int, height: Int) {
+                        if (client !== created) return
+                        if (height > 0) touch.videoAspect = width.toFloat() / height.toFloat()
+                    }
                     override fun onClosed(reason: String) {
+                        if (client !== created) return
                         client = null
+                        nativeRunning = false
+                        connecting = false
+                        created?.close()
                         if (reason == "AUTH_REQUIRED") {
                             askToken(api)
                         } else {
                             fail("Getrennt", reason)
                         }
-                        connecting = false
                     }
                 })
+                created = c
                 client = c
                 c.connect(d.id)
             }
