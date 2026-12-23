@@ -6,6 +6,7 @@ import org.json.JSONObject
 import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
+import org.webrtc.EglBase
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStreamTrack
@@ -20,6 +21,9 @@ import org.webrtc.VideoTrack
 import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Native WebRTC-Session gegen den TailRemote-Host: Video (H264-pref),
@@ -29,6 +33,7 @@ import java.util.concurrent.Executors
 class WebRtcClient(
     context: Context,
     private val api: TailRemoteApi,
+    eglContext: EglBase.Context,
     private val renderer: SurfaceViewRenderer,
     private val listener: Listener,
 ) : PeerConnection.Observer, DataChannel.Observer {
@@ -41,21 +46,22 @@ class WebRtcClient(
     }
 
     companion object {
-        private val factoryInitialized = java.util.concurrent.atomic.AtomicBoolean(false)
+        private val factoryInitialized = AtomicBoolean(false)
     }
 
     @Volatile private var executorThread: Thread? = null
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "tailremote-webrtc").also { executorThread = it }
     }
-    private val egl = org.webrtc.EglBase.create()
-    private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val closed = AtomicBoolean(false)
+    private val closeLatch = CountDownLatch(1)
+    private val sessionIdRef = AtomicReference<String?>(null)
     private var factory: PeerConnectionFactory? = null
     private var pc: PeerConnection? = null
     private var videoTrack: VideoTrack? = null
     @Volatile private var inputChannel: DataChannel? = null
     @Volatile private var mouseChannel: DataChannel? = null
-    @Volatile private var sessionId: String? = null
+    @Volatile private var connected = false
     @Volatile private var firstFrameSeen = false
     private var lastFrameWidth = 0
     private var lastFrameHeight = 0
@@ -77,16 +83,22 @@ class WebRtcClient(
             android.util.Log.i("TailRemote", "video size ${w}x${h}")
             post { listener.onVideoSizeChanged(w, h) }
         }
-        renderer.onFrame(frame)
+        if (!closed.get()) renderer.onFrame(frame)
     }
 
-    private fun post(block: () -> Unit) {
-        if (closed.get() || executor.isShutdown) return
-        runCatching {
+    private fun post(block: () -> Unit): Boolean {
+        if (closed.get() || executor.isShutdown) return false
+        return runCatching {
             executor.execute {
                 if (!closed.get()) block()
             }
-        }
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun deleteRemoteSessionOnce() {
+        val sid = sessionIdRef.getAndSet(null) ?: return
+        Thread { runCatching { api.deleteSession(sid) } }.start()
     }
 
     init {
@@ -100,11 +112,9 @@ class WebRtcClient(
             }
         }
         factory = PeerConnectionFactory.builder()
-            .setVideoEncoderFactory(DefaultVideoEncoderFactory(egl.eglBaseContext, true, true))
-            .setVideoDecoderFactory(DefaultVideoDecoderFactory(egl.eglBaseContext))
+            .setVideoEncoderFactory(DefaultVideoEncoderFactory(eglContext, true, true))
+            .setVideoDecoderFactory(DefaultVideoDecoderFactory(eglContext))
             .createPeerConnectionFactory()
-        renderer.init(egl.eglBaseContext, null)
-        renderer.setScalingType(org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FIT)
     }
 
     fun connect(displayId: String) {
@@ -138,19 +148,46 @@ class WebRtcClient(
                         Thread {
                             try {
                                 val answer = api.offer(desc.description, displayId)
-                                val cands = answer.sdp.lines().filter { it.startsWith("a=candidate:") }.joinToString(" | ")
-                                val iceOpts = answer.sdp.lines().filter { it.startsWith("a=ice-") || it.startsWith("a=setup:") || it.startsWith("c=") }.distinct().joinToString(" | ")
-                                android.util.Log.i("TailRemote", "offer ok session=${answer.sessionId} sdpLen=${answer.sdp.length} cands=[$cands] opts=[$iceOpts]")
+                                android.util.Log.i("TailRemote", "offer ok session=${answer.sessionId} sdpLen=${answer.sdp.length}")
+                                sessionIdRef.set(answer.sessionId)
                                 if (closed.get()) {
-                                    runCatching { api.deleteSession(answer.sessionId) }
+                                    val sid = sessionIdRef.getAndSet(null)
+                                    if (sid != null) runCatching { api.deleteSession(sid) }
                                     return@Thread
                                 }
-                                post {
-                                    sessionId = answer.sessionId
+                                val posted = post {
                                     pc?.setRemoteDescription(
                                         RelayObserver("remote"),
                                         SessionDescription(SessionDescription.Type.ANSWER, answer.sdp)
                                     )
+                                }
+                                if (!posted || closed.get()) {
+                                    val sid = sessionIdRef.getAndSet(null)
+                                    if (sid != null) runCatching { api.deleteSession(sid) }
+                                    return@Thread
+                                }
+                                // Falls der Host die Session sofort abbricht (z.B. Mac-Display im Ruhezustand / Deckel zu),
+                                // Host-Fehler zeitnah melden statt 30s auf ICE-Timeout zu warten.
+                                if (closeLatch.await(4, TimeUnit.SECONDS)) return@Thread
+                                if (!closed.get() && !firstFrameSeen) {
+                                    val st = runCatching { api.status() }.getOrNull()
+                                    if (st != null && st.hasSessionsField && answer.sessionId !in st.sessionIds) {
+                                        val reason = st.lastSessionError ?: "Host hat die Session beendet"
+                                        android.util.Log.w("TailRemote", "Host closed session ${answer.sessionId}: $reason")
+                                        post { listener.onClosed(reason) }
+                                        return@Thread
+                                    }
+                                    if (closeLatch.await(11, TimeUnit.SECONDS)) return@Thread
+                                    if (!closed.get() && !firstFrameSeen) {
+                                        val st2 = runCatching { api.status() }.getOrNull()
+                                        val reason = if (st2 != null && st2.hasSessionsField && answer.sessionId !in st2.sessionIds) {
+                                            st2.lastSessionError ?: "Host hat die Session beendet"
+                                        } else {
+                                            "Kein Videostream vom Host empfangen"
+                                        }
+                                        android.util.Log.w("TailRemote", "No first frame after 15s for ${answer.sessionId}: $reason")
+                                        post { listener.onClosed(reason) }
+                                    }
                                 }
                             } catch (e: Exception) {
                                 val reason = if (e is TailRemoteApi.ApiException && e.status == 401) {
@@ -196,14 +233,10 @@ class WebRtcClient(
         if (channelOpened) sendRawText("request-keyframe")
     }
 
-    fun close() {
+    fun close(onDisposed: (() -> Unit)? = null) {
         if (!closed.compareAndSet(false, true)) return
-        val sid = sessionId
-        sessionId = null
-        if (sid != null) {
-            Thread { runCatching { api.deleteSession(sid) } }.start()
-        }
-        val latch = CountDownLatch(1)
+        closeLatch.countDown()
+        deleteRemoteSessionOnce()
         val cleanup = Runnable {
             try {
                 runCatching { videoTrack?.removeSink(videoSink) }
@@ -216,30 +249,30 @@ class WebRtcClient(
                 runCatching { pc?.close() }
                 runCatching { pc?.dispose() }
                 pc = null
-                runCatching { renderer.release() }
                 runCatching { factory?.dispose() }
                 factory = null
-                runCatching { egl.release() }
             } finally {
-                latch.countDown()
+                runCatching { onDisposed?.invoke() }
             }
         }
         if (Thread.currentThread() === executorThread) {
             cleanup.run()
+            executor.shutdown()
         } else {
-            val scheduled = runCatching { executor.execute(cleanup); true }.getOrDefault(false)
-            if (scheduled) {
-                runCatching { latch.await(2, java.util.concurrent.TimeUnit.SECONDS) }
+            val scheduled = runCatching {
+                executor.execute(cleanup)
+                true
+            }.getOrDefault(false)
+            executor.shutdown()
+            if (!scheduled) {
+                runCatching { onDisposed?.invoke() }
             }
         }
-        executor.shutdown()
     }
 
     // ---------- PeerConnection.Observer ----------
 
-    override fun onIceCandidate(candidate: IceCandidate) {
-        android.util.Log.i("TailRemote", "localIce=${candidate.sdp}")
-    }
+    override fun onIceCandidate(candidate: IceCandidate) {}
 
     override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>) {}
 
@@ -255,6 +288,7 @@ class WebRtcClient(
     override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
         android.util.Log.i("TailRemote", "pc=$newState")
         if (newState == PeerConnection.PeerConnectionState.CONNECTED) {
+            connected = true
             post { listener.onConnected() }
         } else if (newState == PeerConnection.PeerConnectionState.FAILED ||
             newState == PeerConnection.PeerConnectionState.CLOSED

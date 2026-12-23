@@ -4,6 +4,7 @@ import android.webkit.CookieManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
 
@@ -12,7 +13,17 @@ import java.net.URLEncoder
  * Upstream-Repo). Alle Aufrufe sind JSON über HTTPS; Cookies (Auth-Token im
  * Direct-Modus) kommen vom systemweiten CookieManager.
  */
-class TailRemoteApi(private val baseUrl: String) {
+class TailRemoteApi(baseUrl: String) {
+    private val normalizedBase = baseUrl.trim().trimEnd('/')
+    private val origin: String = runCatching {
+        val u = URI(normalizedBase)
+        val host = u.host
+        if (!u.scheme.isNullOrBlank() && !host.isNullOrBlank()) {
+            if (u.port > 0) "${u.scheme}://$host:${u.port}" else "${u.scheme}://$host"
+        } else {
+            normalizedBase
+        }
+    }.getOrDefault(normalizedBase)
 
     data class Display(
         val id: String,
@@ -26,12 +37,15 @@ class TailRemoteApi(private val baseUrl: String) {
         val platform: String,
         val codecs: List<String>,
         val displays: List<Display>,
+        val lastSessionError: String? = null,
+        val sessionIds: Set<String> = emptySet(),
+        val hasSessionsField: Boolean = false,
     )
 
     data class OfferAnswer(val sessionId: String, val sdp: String)
 
     private fun join(path: String) =
-        if (baseUrl.endsWith("/")) baseUrl + path.drop(1) else baseUrl + path
+        if (path.startsWith("/")) normalizedBase + path else "$normalizedBase/$path"
 
     private fun request(path: String, method: String, body: JSONObject?): String {
         val url = URL(join(path))
@@ -43,22 +57,22 @@ class TailRemoteApi(private val baseUrl: String) {
                 setRequestProperty("Content-Type", "application/json")
                 doOutput = true
             }
-            val cookie = CookieManager.getInstance().getCookie(baseUrl)
+            val cookie = CookieManager.getInstance().getCookie(normalizedBase)
             if (!cookie.isNullOrBlank()) setRequestProperty("Cookie", cookie)
             // Der Host prüft bei Nicht-GET den Origin gegen die Serve-URL
-            setRequestProperty("Origin", baseUrl)
+            setRequestProperty("Origin", origin)
         }
         body?.let { conn.outputStream.use { it.write(body.toString().toByteArray()) } }
         val code = conn.responseCode
         val setCookie = conn.getHeaderField("Set-Cookie")
         if (setCookie != null) {
-            CookieManager.getInstance().setCookie(baseUrl, setCookie)
+            CookieManager.getInstance().setCookie(normalizedBase, setCookie)
         }
         val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
             ?.bufferedReader()?.use { it.readText() } ?: ""
         conn.disconnect()
         if (code !in 200..299) {
-            val err = runCatching { JSONObject(text).optString("error") }.getOrNull()
+            val err = runCatching { JSONObject(text).optString("error").takeIf { it.isNotBlank() } }.getOrNull()
             throw ApiException(code, err ?: "HTTP $code")
         }
         return text
@@ -83,11 +97,27 @@ class TailRemoteApi(private val baseUrl: String) {
         val codecs = mutableListOf<String>()
         val codecArr = host.optJSONArray("codecs")
         if (codecArr != null) for (i in 0 until codecArr.length()) codecs.add(codecArr.getString(i))
+        val lastSessionError = if (root.isNull("lastSessionError")) {
+            null
+        } else {
+            root.optString("lastSessionError").takeIf { it.isNotBlank() }
+        }
+        val sessionIds = mutableSetOf<String>()
+        val sessArr = root.optJSONArray("sessions")
+        if (sessArr != null) {
+            for (i in 0 until sessArr.length()) {
+                val sid = sessArr.optJSONObject(i)?.optString("id")
+                if (!sid.isNullOrBlank()) sessionIds.add(sid)
+            }
+        }
         return Status(
             name = host.optString("name", host.optString("hostname", "Mac")),
             platform = host.optString("platform", "macos"),
             codecs = codecs,
             displays = displays.ifEmpty { listOf(Display("0", 1920, 1080, true)) },
+            lastSessionError = lastSessionError,
+            sessionIds = sessionIds,
+            hasSessionsField = sessArr != null,
         )
     }
 

@@ -24,7 +24,10 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import org.webrtc.EglBase
+import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
+import java.util.concurrent.atomic.AtomicLong
 
 class MainActivity : Activity() {
 
@@ -44,11 +47,13 @@ class MainActivity : Activity() {
     private lateinit var imeEdit: EditText
     private lateinit var modButtons: Map<Int, Button>
 
-    private var client: WebRtcClient? = null
+    private var eglBase: EglBase? = null
+    @Volatile private var client: WebRtcClient? = null
     private lateinit var touch: TouchController
-    private var nativeRunning = false
+    @Volatile private var nativeRunning = false
 
     @Volatile private var connecting = false
+    private val sessionGen = AtomicLong(0)
 
     private val targetUrl: String
         get() = getSharedPreferences(PREFS, MODE_PRIVATE)
@@ -76,8 +81,20 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        client?.close()
+        sessionGen.incrementAndGet()
+        val prev = client
         client = null
+        nativeRunning = false
+        connecting = false
+        val egl = eglBase
+        eglBase = null
+        if (prev != null) {
+            prev.close(onDisposed = { runCatching { egl?.release() } })
+            runCatching { renderer.release() }
+        } else {
+            runCatching { renderer.release() }
+            runCatching { egl?.release() }
+        }
         super.onDestroy()
     }
 
@@ -102,6 +119,10 @@ class MainActivity : Activity() {
         root = FrameLayout(this)
 
         renderer = SurfaceViewRenderer(this)
+        val egl = EglBase.create()
+        eglBase = egl
+        renderer.init(egl.eglBaseContext, null)
+        renderer.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
         touch = TouchController(renderer) { bytes, unreliable -> client?.send(bytes, unreliable) }
         root.addView(
             renderer,
@@ -199,7 +220,7 @@ class MainActivity : Activity() {
             addView(spinner, centerParams())
             addView(statusText, matchParams().apply { setMargins(0, 20, 0, 0) })
             addView(errorText)
-            addView(btn("Erneut versuchen") { startSession() }, matchParams().apply { topMargin = 32 })
+            addView(btn("Erneut versuchen") { startSession(force = true) }, matchParams().apply { topMargin = 32 })
             addView(btn("Tailscale öffnen") { TailnetGate.openApp(this@MainActivity) }, matchParams().apply { topMargin = 12 })
             addView(btn("Browser-Fallback") { showWebViewFallback() }, matchParams().apply { topMargin = 12 })
             addView(btn("URL ändern") { askUrl() }, matchParams().apply { topMargin = 12 })
@@ -317,8 +338,9 @@ class MainActivity : Activity() {
     // Session-Aufbau
     // ------------------------------------------------------------------
 
-    private fun startSession() {
-        if (connecting) return
+    private fun startSession(force: Boolean = false) {
+        if (connecting && !force) return
+        sessionGen.incrementAndGet()
         connecting = true
         nativeRunning = false
         val prev = client
@@ -397,7 +419,7 @@ class MainActivity : Activity() {
                 touch.videoAspect = if (d.height > 0) d.width.toFloat() / d.height else 16f / 9f
                 status("WebRTC-Verbindung…")
                 var created: WebRtcClient? = null
-                val c = WebRtcClient(this, api, renderer, object : WebRtcClient.Listener {
+                val c = WebRtcClient(this, api, eglBase!!.eglBaseContext, renderer, object : WebRtcClient.Listener {
                     override fun onConnected() {}
                     override fun onFirstFrame(width: Int, height: Int) {
                         if (client !== created) return
