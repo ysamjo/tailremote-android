@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Bildschirm -->
+    <path
+        android:fillColor="#4FD1C5"
+        android:pathData="M30,36 L78,36 A4,4 0 0 1 82,40 L82,64 A4,4 0 0 1 78,68 L30,68 A4,4 0 0 1 26,64 L26,40 A4,4 0 0 1 30,36 Z M32,42 L76,42 L76,62 L32,62 Z" />
+    <!-- Pfeil nach rechts oben (Remote) -->
+    <path
+        android:fillColor="#4FD1C5"
+        android:pathData="M44,57 L56,45 M56,45 L48,45 M56,45 L56,53"
+        android:strokeColor="#4FD1C5"
+        android:strokeWidth="3"
+        android:strokeLineCap="round" />
+    <!-- Ständer -->
+    <path
+        android:fillColor="#4FD1C5"
+        android:pathData="M50,68 L58,68 L61,76 L47,76 Z" />
+</vector>
