@@ -380,27 +380,27 @@ class MainActivity : Activity() {
 
             runOnUiThread {
                 touch.videoAspect = if (d.height > 0) d.width.toFloat() / d.height else 16f / 9f
-            }
-            status("WebRTC-Verbindung…")
-            val c = WebRtcClient(this, api, renderer, object : WebRtcClient.Listener {
-                override fun onConnected() {}
-                override fun onFirstFrame() {
-                    nativeRunning = true
-                    connecting = false
-                    runOnUiThread { overlay.visibility = View.GONE }
-                }
-                override fun onClosed(reason: String) {
-                    client = null
-                    if (reason == "AUTH_REQUIRED") {
-                        askToken(api)
-                    } else {
-                        fail("Getrennt", reason)
+                status("WebRTC-Verbindung…")
+                val c = WebRtcClient(this, api, renderer, object : WebRtcClient.Listener {
+                    override fun onConnected() {}
+                    override fun onFirstFrame() {
+                        nativeRunning = true
+                        connecting = false
+                        runOnUiThread { overlay.visibility = View.GONE }
                     }
-                    connecting = false
-                }
-            })
-            client = c
-            c.connect(d.id)
+                    override fun onClosed(reason: String) {
+                        client = null
+                        if (reason == "AUTH_REQUIRED") {
+                            askToken(api)
+                        } else {
+                            fail("Getrennt", reason)
+                        }
+                        connecting = false
+                    }
+                })
+                client = c
+                c.connect(d.id)
+            }
         }.start()
     }
 
