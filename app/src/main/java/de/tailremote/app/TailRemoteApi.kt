@@ -45,6 +45,8 @@ class TailRemoteApi(private val baseUrl: String) {
             }
             val cookie = CookieManager.getInstance().getCookie(baseUrl)
             if (!cookie.isNullOrBlank()) setRequestProperty("Cookie", cookie)
+            // Der Host prüft bei Nicht-GET den Origin gegen die Serve-URL
+            setRequestProperty("Origin", baseUrl)
         }
         body?.let { conn.outputStream.use { it.write(body.toString().toByteArray()) } }
         val code = conn.responseCode
